@@ -2,12 +2,12 @@ import argparse
 import os
 import pathlib
 import traceback
-from typing import Callable
+from typing import Any, Callable, Generator
 
 import yaml
 from beets import config, ui
 from beets.dbcore.query import MatchQuery
-from beets.library import Item
+from beets.library import Item, Library
 from beets.plugins import BeetsPlugin
 from beets.util import normpath
 from plexapi import exceptions
@@ -42,9 +42,8 @@ class GdPlaylists(BeetsPlugin):
         baseurl = f"{protocol}://" + config["plex"]["host"].get()
 
         self.plex_url = baseurl
-        self.plex = None
+        self.plex: PlexServer | None = None
         self.music = None
-
 
     def setup(self):
         if self.plex is not None:
@@ -62,7 +61,6 @@ class GdPlaylists(BeetsPlugin):
         except exceptions.NotFound:
             raise ui.UserError(f"{config['plex']['library_name']} library not found")
 
-
     def config_playlist_dir(self) -> str:
         key = "playlist_dir"
         return normpath(self.config[key].get(str)).decode("utf-8")
@@ -71,7 +69,22 @@ class GdPlaylists(BeetsPlugin):
         key = "remote_dir"
         return normpath(self.config[key].get(str)).decode("utf-8")
 
-    def _create_playlist(self, lib, title, tracks, playlist_dir, remote_dir):
+    def _check_playlist(self, lib: Library, title: str, tracks: list[dict[str, Any]]):
+        found_count = 0
+        with lib.transaction():
+            for t in tracks:
+                query = MatchQuery("mb_trackid", t["mbid"], fast=True)
+                found = lib.items(query)
+                if found:
+                    found_count = found_count + 1
+
+        releases = list(set([t["release_title"] for t in tracks]))
+
+        print(
+            f"Found {found_count / len(tracks) * 100}% of tracks in {title} ({','.join(releases)})"
+        )
+
+    def _create_playlist(self, lib: Library, title, tracks, playlist_dir, remote_dir):
         with lib.transaction():
             playlist_tracks = []
             for t in tracks:
@@ -100,6 +113,7 @@ class GdPlaylists(BeetsPlugin):
             "Creating plex playlist from {}", os.path.join(remote_dir, filename)
         )
         try:
+            assert self.plex is not None
             self.plex.createPlaylist(
                 title,
                 section=self.music,
@@ -109,6 +123,19 @@ class GdPlaylists(BeetsPlugin):
             traceback.print_exc()
             self._log.error("Error creating playlist: {}", e)
 
+    def playlists(self) -> Generator[dict[str, Any], None, None]:
+        base = pathlib.Path(
+            os.path.join(pathlib.Path(__file__).parent.absolute(), "playlists")
+        )
+
+        paths = [str(i) for i in base.iterdir() if not i.is_dir()]
+        paths = sorted(paths)
+
+        for item in paths:
+            with open(item, "r") as _f:
+                data = yaml.safe_load(_f)
+                yield data
+
     def sync(self, lib, playlist_dir, remote_dir):
         self.setup()
         if playlist_dir is None:
@@ -117,23 +144,47 @@ class GdPlaylists(BeetsPlugin):
         if remote_dir is None:
             remote_dir = self.config_remote_dir()
 
-        base = pathlib.Path(
-            os.path.join(pathlib.Path(__file__).parent.absolute(), "playlists")
+        for data in self.playlists():
+            self._create_playlist(
+                lib, data["title"], data["tracks"], playlist_dir, remote_dir
+            )
+
+    def list(self, lib):
+        """Lists the releases found in the current library"""
+        print("In the list command")
+        for data in self.playlists():
+            self._check_playlist(lib, data["title"], data["tracks"])
+
+    def commands(self):
+        sync_cmd = SyncCommand(self)
+        list_cmd = ListCommand(self)
+
+        return [sync_cmd, list_cmd]
+
+
+class ListCommand(ui.Subcommand):
+    name = "gdlist"
+    aliases = ()
+    help = "List the releases found in the local database"
+
+    def __init__(self, plugin: GdPlaylists):
+        self.plugin = plugin
+
+        parser = argparse.ArgumentParser()
+        parser.set_defaults(func=self.list)
+
+        super(ListCommand, self).__init__(
+            self.name, parser, self.help, aliases=self.aliases
         )
-        for item in base.iterdir():
-            if item.is_dir():
-                continue
 
-            with open(str(item), "r") as _f:
-                data = yaml.safe_load(_f)
-                self._create_playlist(
-                    lib, data["title"], data["tracks"], playlist_dir, remote_dir
-                )
+    def list(self, lib, _):
+        self.plugin.list(lib)
 
-    def commands(self) -> list[ui.Subcommand]:
-        cmd = SyncCommand(self)
+    def func(self, lib, opts, _):
+        opts.func(lib, opts)
 
-        return [cmd]
+    def parse_args(self, args):
+        return self.parser.parse_args(args), []
 
 
 class SyncCommand(ui.Subcommand):
