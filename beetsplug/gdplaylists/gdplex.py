@@ -12,14 +12,17 @@ from beets.plugins import BeetsPlugin
 from beets.util import normpath
 from plexapi import exceptions
 from plexapi.server import PlexServer
+from py_markdown_table.markdown_table import markdown_table
 from slugify import slugify
 
 
 class GdPlaylists(BeetsPlugin):
     def __init__(self):
-        super(GdPlaylists, self).__init__()
+        super().__init__()
 
         self.config_dir = config.config_dir()
+
+        default_playlist_dir = os.path.join(config["directory"].get(), ".playlists")
 
         config["plex"].add(
             {
@@ -32,9 +35,12 @@ class GdPlaylists(BeetsPlugin):
             }
         )
 
-        default_playlist_dir = os.path.join(config["directory"].get(), ".playlists")
-        config["gdplex"].add({"playlist_dir": default_playlist_dir})
-        config["gdplex"].add({"remote_dir": default_playlist_dir})
+        config["gdplex"].add(
+            {
+                "playlist_dir": default_playlist_dir,
+                "remote_dir": default_playlist_dir,
+            }
+        )
 
         config["plex"]["token"].redact = True
         protocol = "https" if config["plex"]["secure"].get() else "http"
@@ -69,20 +75,55 @@ class GdPlaylists(BeetsPlugin):
         key = "remote_dir"
         return normpath(self.config[key].get(str)).decode("utf-8")
 
-    def _check_playlist(self, lib: Library, title: str, tracks: list[dict[str, Any]]):
+    def _check_playlist(
+        self,
+        lib: Library,
+        title: str,
+        tracks: list[dict[str, Any]],
+    ) -> tuple[str, int, dict[str, list[str]]]:
+        """Looks through the library to find out how many tracks it contains from each playlist.
+
+        Returns a tuple:
+            * playlist title
+            * percentage of tracks found
+            * dict of releases that have missing tracks, and their missing tracks
+        """
         found_count = 0
+        missing_tracks = []
         with lib.transaction():
             for t in tracks:
                 query = MatchQuery("mb_trackid", t["mbid"], fast=True)
                 found = lib.items(query)
                 if found:
                     found_count = found_count + 1
+                else:
+                    missing_tracks.append(t)
 
-        releases = list(set([t["release_title"] for t in tracks]))
+        found_pct = int(found_count / len(tracks) * 100)
 
-        print(
-            f"Found {found_count / len(tracks) * 100}% of tracks in {title} ({','.join(releases)})"
-        )
+        releases = dict()
+        if len(missing_tracks):
+            for t in missing_tracks:
+                disc, track_number = t["release_position"].split("-")
+                release_title = t["release_title"]
+
+                missing_discs = releases.get(release_title, {})
+                if disc in missing_discs:
+                    missing_discs[disc].append(int(track_number))
+                else:
+                    missing_discs[disc] = [int(track_number)]
+
+                releases[release_title] = missing_discs
+
+            for title, discs in releases.items():
+                disc_infos = []
+                for k, v in discs.items():
+                    disc_infos.append(f"Disc {k}: {compress_ranges(sorted(v))}")
+                releases[title] = disc_infos
+        else:
+            releases = {t["release_title"]: [] for t in tracks}
+
+        return (title, found_pct, releases)
 
     def _create_playlist(self, lib: Library, title, tracks, playlist_dir, remote_dir):
         with lib.transaction():
@@ -149,17 +190,40 @@ class GdPlaylists(BeetsPlugin):
                 lib, data["title"], data["tracks"], playlist_dir, remote_dir
             )
 
-    def list(self, lib):
+    def list(self, lib, *, missing_only: bool = False):
         """Lists the releases found in the current library"""
-        print("In the list command")
+        pl_data = []
         for data in self.playlists():
-            self._check_playlist(lib, data["title"], data["tracks"])
+            print(f"Checking {data['title']}")
+            pl_data.append(
+                self._check_playlist(
+                    lib,
+                    data["title"],
+                    data["tracks"],
+                )
+            )
 
-    def commands(self):
+        md_data = []
+        for p in pl_data:
+            if missing_only and p[1] < 100 or not missing_only:
+                md_data.append(
+                    {
+                        "title": p[0],
+                        "completeness": p[1],
+                        "missing": ",".join(
+                            [f"{k} ({', '.join(v)})" for k, v in p[2].items()]
+                        ),
+                    }
+                )
+
+        markdown = markdown_table(md_data).get_markdown()
+        print(markdown)
+
+    def commands(self) -> tuple[()]:
         sync_cmd = SyncCommand(self)
         list_cmd = ListCommand(self)
 
-        return [sync_cmd, list_cmd]
+        return tuple([sync_cmd, list_cmd])
 
 
 class ListCommand(ui.Subcommand):
@@ -171,17 +235,15 @@ class ListCommand(ui.Subcommand):
         self.plugin = plugin
 
         parser = argparse.ArgumentParser()
-        parser.set_defaults(func=self.list)
+        parser.add_argument("-m", "--missing", action="store_true")
 
         super(ListCommand, self).__init__(
             self.name, parser, self.help, aliases=self.aliases
         )
 
-    def list(self, lib, _):
-        self.plugin.list(lib)
-
     def func(self, lib, opts, _):
-        opts.func(lib, opts)
+        v = vars(opts)
+        self.plugin.list(lib, missing_only=v.get("missing"))
 
     def parse_args(self, args):
         return self.parser.parse_args(args), []
@@ -199,7 +261,7 @@ class SyncCommand(ui.Subcommand):
         parser.set_defaults(func=self.sync)
 
         subparsers = parser.add_subparsers(
-            prog=parser.prog + " gdplaylists", dest="command", required=False
+            prog=parser.prog + " gdplex", dest="command", required=False
         )
 
         sync_parser = subparsers.add_parser("sync")
@@ -230,3 +292,29 @@ class SyncCommand(ui.Subcommand):
 
     def parse_args(self, args):
         return self.parser.parse_args(args), []
+
+
+def compress_ranges(nums):
+    if not nums:
+        return ""
+
+    result = []
+    start = nums[0]
+    end = nums[0]
+
+    for i in range(1, len(nums)):
+        if nums[i] == end + 1:
+            end = nums[i]
+        else:
+            if start == end:
+                result.append(str(start))
+            else:
+                result.append(f"{start}-{end}")
+            start = end = nums[i]
+
+    if start == end:
+        result.append(str(start))
+    else:
+        result.append(f"{start}-{end}")
+
+    return ", ".join(result)

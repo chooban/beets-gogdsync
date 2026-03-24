@@ -9,3 +9,4 @@ beets_gogdplex.egg-info/
 beets_gdplaylists.egg-info/*
 **/*.pyc
 playlists.zip
+beetsplug/gdplaylists/__pycache__/gdplex.cpython-310.pyc
