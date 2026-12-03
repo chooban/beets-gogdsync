@@ -2,18 +2,16 @@ import argparse
 import os
 import pathlib
 import traceback
-from typing import Any, Callable, Generator
+from typing import Any, Generator
 
 import yaml
 from beets import config, ui
 from beets.dbcore.query import MatchQuery
-from beets.library import Item, Library
+from beets.library import Library
 from beets.plugins import BeetsPlugin
-from beets.util import normpath
 from plexapi import exceptions
 from plexapi.server import PlexServer
 from py_markdown_table.markdown_table import markdown_table
-from slugify import slugify
 
 
 class GdPlaylists(BeetsPlugin):
@@ -21,8 +19,6 @@ class GdPlaylists(BeetsPlugin):
         super().__init__()
 
         self.config_dir = config.config_dir()
-
-        default_playlist_dir = os.path.join(config["directory"].get(), ".playlists")
 
         config["plex"].add(
             {
@@ -32,13 +28,6 @@ class GdPlaylists(BeetsPlugin):
                 "library_name": "Music",
                 "secure": False,
                 "ignore_cert_errors": False,
-            }
-        )
-
-        config["gdplex"].add(
-            {
-                "playlist_dir": default_playlist_dir,
-                "remote_dir": default_playlist_dir,
             }
         )
 
@@ -66,14 +55,6 @@ class GdPlaylists(BeetsPlugin):
             self.music = self.plex.library.section(config["plex"]["library_name"].get())
         except exceptions.NotFound:
             raise ui.UserError(f"{config['plex']['library_name']} library not found")
-
-    def config_playlist_dir(self) -> str:
-        key = "playlist_dir"
-        return normpath(self.config[key].get(str)).decode("utf-8")
-
-    def config_remote_dir(self) -> str:
-        key = "remote_dir"
-        return normpath(self.config[key].get(str)).decode("utf-8")
 
     def _check_playlist(
         self,
@@ -125,70 +106,115 @@ class GdPlaylists(BeetsPlugin):
 
         return (title, found_pct, releases)
 
-    def _create_playlist(self, lib: Library, title, tracks, playlist_dir, remote_dir):
+    def _create_playlist(self, lib: Library, title, tracks):
+
+        self._log.info(f"Looking for tracks for {title}")
         with lib.transaction():
-            playlist_tracks = []
+            track_entries = []
             for t in tracks:
                 query = MatchQuery("mb_trackid", t["mbid"], fast=True)
                 found = lib.items(query)
                 if found:
-                    playlist_tracks.append(found[0])
+                    item = found[0]
+                    track_entries.append(
+                        {
+                            "title": item.title,
+                            "album": item.album,
+                            "disc": item.disc,
+                            "track": item.track,
+                        }
+                    )
 
-        # Create m3u playlist
-        if len(playlist_tracks) == 0:
+        if len(track_entries) == 0:
             self._log.debug("No tracks found for {}", title)
             return
 
-        item_path: Callable[[Item], str] = lambda item: item.path.decode("utf-8")
-        paths = [item_path(item) for item in playlist_tracks]
+        plex_items = []
+        not_found = []
 
-        filename = slugify(title) + ".m3u"
-        full_path = os.path.join(playlist_dir, filename)
+        for entry in track_entries:
+            try:
+                self._log.debug("Searching for {}", entry["title"])
+                results = self.music.searchTracks(title=entry["title"])
+            except Exception as e:
+                self._log.warning(
+                    "Search failed for track '{}': {}", entry["title"], e
+                )
+                not_found.append(entry["title"])
+                continue
 
-        self._log.debug("Opening playlist file for writing: {}", full_path)
-        with open(full_path, "w") as file:
-            write_str = "\n".join(paths)
-            file.write(write_str)
+            match = None
+            for r in results:
+                if r.parentTitle == entry["album"]:
+                    if r.parentIndex == entry["disc"] and r.index == entry["track"]:
+                        match = r
+                        break
 
-        self._log.debug(
-            "Creating plex playlist from {}", os.path.join(remote_dir, filename)
-        )
+            if not match:
+                for r in results:
+                    if r.parentTitle == entry["album"]:
+                        match = r
+                        break
+
+            if not match and len(results) == 1:
+                match = results[0]
+
+            if match:
+                plex_items.append(match)
+            else:
+                not_found.append(entry["title"])
+
+        if not_found:
+            self._log.warning(
+                "{} / {} tracks not found in Plex for '{}': {}",
+                len(not_found),
+                len(track_entries),
+                title,
+                ", ".join(not_found[:5]),
+            )
+
+        if not plex_items:
+            self._log.debug("No tracks found in Plex for {}", title)
+            return
+
         try:
             assert self.plex is not None
-            self.plex.createPlaylist(
-                title,
-                section=self.music,
-                m3ufilepath=os.path.join(remote_dir, filename),
+            self.plex.createPlaylist(title, section=self.music, items=plex_items)
+            self._log.info(
+                "Created Plex playlist '{}' with {} tracks", title, len(plex_items)
             )
         except Exception as e:
             traceback.print_exc()
             self._log.error("Error creating playlist: {}", e)
 
-    def playlists(self) -> Generator[dict[str, Any], None, None]:
+    def _playlist_data(self) -> Generator[tuple[pathlib.Path, dict[str, Any]], None, None]:
         base = pathlib.Path(
             os.path.join(pathlib.Path(__file__).parent.absolute(), "playlists")
         )
 
-        paths = [str(i) for i in base.iterdir() if not i.is_dir()]
-        paths = sorted(paths)
+        paths = sorted(str(i) for i in base.iterdir() if not i.is_dir())
 
         for item in paths:
+            path = pathlib.Path(item)
             with open(item, "r") as _f:
-                data = yaml.safe_load(_f)
+                yield path, yaml.safe_load(_f)
+
+    def playlists(self, playlist: str | None = None) -> Generator[dict[str, Any], None, None]:
+        for path, data in self._playlist_data():
+            if playlist is None:
+                yield data
+            elif path.stem == playlist or playlist.lower() in data["title"].lower():
                 yield data
 
-    def sync(self, lib, playlist_dir, remote_dir):
+    def list_playlists(self):
+        for path, data in self._playlist_data():
+            print(f"{path.stem}\t{data['title']}")
+
+    def sync(self, lib, playlist=None):
         self.setup()
-        if playlist_dir is None:
-            playlist_dir = self.config_playlist_dir()
 
-        if remote_dir is None:
-            remote_dir = self.config_remote_dir()
-
-        for data in self.playlists():
-            self._create_playlist(
-                lib, data["title"], data["tracks"], playlist_dir, remote_dir
-            )
+        for data in self.playlists(playlist):
+            self._create_playlist(lib, data["title"], data["tracks"])
 
     def list(self, lib, *, missing_only: bool = False):
         """Lists the releases found in the current library"""
@@ -259,6 +285,12 @@ class SyncCommand(ui.Subcommand):
 
         parser = argparse.ArgumentParser()
         parser.set_defaults(func=self.sync)
+        parser.add_argument(
+            "--list",
+            action="store_true",
+            dest="list_playlists",
+            help="list available playlist dates and titles, then exit",
+        )
 
         subparsers = parser.add_subparsers(
             prog=parser.prog + " gdplex", dest="command", required=False
@@ -267,16 +299,16 @@ class SyncCommand(ui.Subcommand):
         sync_parser = subparsers.add_parser("sync")
         sync_parser.set_defaults(func=self.sync)
         sync_parser.add_argument(
-            "--playlist-dir",
-            dest="playlist_dir",
-            metavar="PATH",
-            help="local directory to write files to",
+            "--playlist",
+            dest="playlist",
+            metavar="DATE",
+            help="only sync the playlist for the given show date (YYYY-MM-DD)",
         )
         sync_parser.add_argument(
-            "--remote-playlist-dir",
-            dest="remote_dir",
-            metavar="PATH",
-            help="where plex will see the playlist_dir",
+            "--list",
+            action="store_true",
+            dest="list_playlists",
+            help="list available playlist dates and titles, then exit",
         )
 
         super(SyncCommand, self).__init__(
@@ -285,7 +317,10 @@ class SyncCommand(ui.Subcommand):
 
     def sync(self, lib, opts):
         o = vars(opts)
-        self.plugin.sync(lib, o.get("playlist_dir"), o.get("remote_dir"))
+        if o.get("list_playlists"):
+            self.plugin.list_playlists()
+            return
+        self.plugin.sync(lib, o.get("playlist"))
 
     def func(self, lib, opts, _):
         opts.func(lib, opts)

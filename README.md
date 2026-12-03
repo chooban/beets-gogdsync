@@ -12,12 +12,9 @@ to the disc order which might have been changed to fit more onto the discs.
 * Updates the same playlists if you add more releases to your library
 
 
-It does this by creating m3u playlist files for each show that it knows about
-and can find tracks for you in your library. This all done by Musicbrainz track IDs, so your 
-library will need to be properly tagged.
-
-The m3u file is copied to where your Plex server can read it, and then Plex is instructed
-to create a playlist.
+It does this by matching the tracks for each show against your library by
+Musicbrainz track IDs (so your library will need to be properly tagged) and
+creating the Plex playlist directly via the Plex API.
 
 
 # Installation
@@ -47,25 +44,13 @@ plex:
     library_name: "Music"
 ```
 
-By default, the m3u files will be placed in a directory called `.playlists` in the root
-of your library (`directory` in your config file). If you need to change that, you can 
-reconfigure the plugin:
-
-```yaml
-gdplex:
-    playlist_dir: "/Volumes/music/.playlists/"
-    # remote_dir: "/music/.playlists/"
-```
-
-If, for some reason, this means the directory that Plex sees is different, you can configure
-that with the `remote_dir` field. If your beets and plex servers see the same files at 
-the same paths, you won't need that at all.
-
 
 # Usage
 
 ```sh
 beet gdplex
+beet gdplex sync --playlist 1977-11-06   # sync a single show
+beet gdplex --list                        # list available shows (date + title)
 
 ```
 
