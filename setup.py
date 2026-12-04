@@ -5,7 +5,6 @@ setup(
         "beets>=1.6.0",
         "plexapi>=4.18.0",
         "pyyaml>=6",
-        "python-slugify>=7",
         "py-markdown-table>=1.3.0",
     ],
     platforms="ALL",

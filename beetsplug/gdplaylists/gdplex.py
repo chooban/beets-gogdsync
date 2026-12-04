@@ -1,15 +1,17 @@
 import argparse
 import os
 import pathlib
+import re
 import traceback
 from typing import Any, Generator
 
 import yaml
 from beets import config, ui
-from beets.dbcore.query import MatchQuery
+from beets.dbcore.query import MatchQuery, OrQuery
 from beets.library import Library
 from beets.plugins import BeetsPlugin
 from plexapi import exceptions
+from plexapi.playlist import Playlist
 from plexapi.server import PlexServer
 from py_markdown_table.markdown_table import markdown_table
 
@@ -106,86 +108,199 @@ class GdPlaylists(BeetsPlugin):
 
         return (title, found_pct, releases)
 
-    def _create_playlist(self, lib: Library, title, tracks):
+    @staticmethod
+    def _track_key(title, disc, track) -> tuple[str, int, int]:
+        """A tolerance-light identity for a track: title plus disc/track numbers.
 
-        self._log.info(f"Looking for tracks for {title}")
+        Punctuation and album titles are deliberately left out so slightly
+        different tagging between beets and Plex doesn't make every track look
+        like a gap.
+        """
+        normalised = re.sub(r"[^\w]+", "", str(title)).casefold()
+        return (normalised, int(disc or 0), int(track or 0))
+
+    def _library_tracks(self, lib: Library, tracks) -> list[dict[str, Any]]:
+        """Return the library items for a show's tracks, in playlist order."""
+        if not tracks:
+            return []
+
+        queries = [MatchQuery("mb_trackid", t["mbid"], fast=True) for t in tracks]
         with lib.transaction():
-            track_entries = []
-            for t in tracks:
-                query = MatchQuery("mb_trackid", t["mbid"], fast=True)
-                found = lib.items(query)
-                if found:
-                    item = found[0]
-                    track_entries.append(
-                        {
-                            "title": item.title,
-                            "album": item.album,
-                            "disc": item.disc,
-                            "track": item.track,
-                        }
-                    )
+            found = lib.items(OrQuery(queries))
 
-        if len(track_entries) == 0:
-            self._log.debug("No tracks found for {}", title)
-            return
+        by_mbid = {}
+        for item in found:
+            by_mbid.setdefault(item.mb_trackid, item)
 
-        plex_items = []
-        not_found = []
-
-        for entry in track_entries:
-            try:
-                self._log.debug("Searching for {}", entry["title"])
-                results = self.music.searchTracks(title=entry["title"])
-            except Exception as e:
-                self._log.warning(
-                    "Search failed for track '{}': {}", entry["title"], e
-                )
-                not_found.append(entry["title"])
+        entries = []
+        for t in tracks:
+            item = by_mbid.get(t["mbid"])
+            if item is None:
                 continue
+            entries.append(
+                {
+                    "title": item.title,
+                    "album": item.album,
+                    "disc": item.disc,
+                    "track": item.track,
+                }
+            )
+        return entries
 
-            match = None
-            for r in results:
-                if r.parentTitle == entry["album"]:
-                    if r.parentIndex == entry["disc"] and r.index == entry["track"]:
-                        match = r
-                        break
+    def _search_plex_track(self, entry):
+        """Find the Plex track matching one library entry, or None."""
+        try:
+            results = self.music.searchTracks(title=entry["title"])
+        except Exception as e:
+            self._log.warning("Search failed for track '{}': {}", entry["title"], e)
+            return None
 
-            if not match:
-                for r in results:
-                    if r.parentTitle == entry["album"]:
-                        match = r
-                        break
+        for r in results:
+            if r.parentTitle == entry["album"]:
+                if r.parentIndex == entry["disc"] and r.index == entry["track"]:
+                    return r
 
-            if not match and len(results) == 1:
-                match = results[0]
+        for r in results:
+            if r.parentTitle == entry["album"]:
+                return r
 
-            if match:
-                plex_items.append(match)
-            else:
-                not_found.append(entry["title"])
+        if len(results) == 1:
+            return results[0]
 
-        if not_found:
+        return None
+
+    def _create_playlist(
+        self,
+        lib: Library,
+        title: str,
+        tracks,
+        existing: list[Playlist] | None = None,
+        dry_run: bool = False,
+    ) -> str:
+        """Create or update one Plex playlist. Returns a short status string."""
+        entries = self._library_tracks(lib, tracks)
+        if not entries:
+            self._log.debug("No tracks found for {}", title)
+            return "empty"
+
+        existing = existing or []
+        if len(existing) > 1:
             self._log.warning(
-                "{} / {} tracks not found in Plex for '{}': {}",
-                len(not_found),
-                len(track_entries),
+                "{} playlists named '{}' found; consolidating to one",
+                len(existing),
                 title,
-                ", ".join(not_found[:5]),
             )
 
-        if not plex_items:
+        existing_items = []
+        for pl in existing:
+            existing_items.extend(pl.items())
+
+        # Map what's already in the playlist by track key, so we only need to
+        # search Plex for the tracks that aren't there yet.
+        present = {}
+        for item in existing_items:
+            key = self._track_key(item.title, item.parentIndex, item.index)
+            present.setdefault(key, item)
+
+        gaps = [
+            e
+            for e in entries
+            if self._track_key(e["title"], e["disc"], e["track"]) not in present
+        ]
+
+        if gaps:
+            self._log.info(
+                "{}: {} gap(s) to fill ({} of {} tracks present)",
+                title,
+                len(gaps),
+                len(entries) - len(gaps),
+                len(entries),
+            )
+
+        not_found = []
+        for entry in gaps:
+            key = self._track_key(entry["title"], entry["disc"], entry["track"])
+            if key in present:
+                continue
+            match = self._search_plex_track(entry)
+            if match is None:
+                not_found.append(entry["title"])
+            else:
+                present[key] = match
+
+        wanted = [
+            present[self._track_key(e["title"], e["disc"], e["track"])]
+            for e in entries
+            if self._track_key(e["title"], e["disc"], e["track"]) in present
+        ]
+
+        if not wanted:
             self._log.debug("No tracks found in Plex for {}", title)
-            return
+            return "empty"
+
+        current_keys = [
+            self._track_key(i.title, i.parentIndex, i.index) for i in existing_items
+        ]
+        wanted_keys = [
+            self._track_key(i.title, i.parentIndex, i.index) for i in wanted
+        ]
+
+        if current_keys == wanted_keys:
+            self._log.info("{}: up to date ({} tracks)", title, len(wanted))
+            if not_found:
+                self._log.warning(
+                    "{} track(s) not in Plex for '{}': {}",
+                    len(not_found),
+                    title,
+                    ", ".join(not_found),
+                )
+            return "unchanged"
+
+        missing = len(set(wanted_keys) - set(current_keys))
+        extra = len(set(current_keys) - set(wanted_keys))
+        reasons = []
+        if len(existing) > 1:
+            reasons.append(f"{len(existing)} duplicate playlists")
+        if missing:
+            reasons.append(f"{missing} missing")
+        if extra:
+            reasons.append(f"{extra} extra")
+        if not reasons:
+            reasons.append("wrong order")
+        reason = ", ".join(reasons)
+
+        if dry_run:
+            print(f"{title}: would update ({reason})")
+            if not_found:
+                print(f"{title}: not in Plex: {', '.join(not_found)}")
+            return "would-update"
+
+        self._log.info("{}: updating ({})", title, reason)
 
         try:
             assert self.plex is not None
-            self.plex.createPlaylist(title, section=self.music, items=plex_items)
+            # Create the replacement before removing the old copies so a
+            # failure can't leave the show without a playlist.
+            self.plex.createPlaylist(title, section=self.music, items=wanted)
+            for pl in existing:
+                pl.delete()
             self._log.info(
-                "Created Plex playlist '{}' with {} tracks", title, len(plex_items)
+                "Created Plex playlist '{}' with {} tracks", title, len(wanted)
             )
         except Exception as e:
             traceback.print_exc()
             self._log.error("Error creating playlist: {}", e)
+            return "error"
+
+        if not_found:
+            self._log.warning(
+                "{} track(s) not in Plex for '{}': {}",
+                len(not_found),
+                title,
+                ", ".join(not_found),
+            )
+
+        return "created"
 
     def _playlist_data(self) -> Generator[tuple[pathlib.Path, dict[str, Any]], None, None]:
         base = pathlib.Path(
@@ -210,11 +325,42 @@ class GdPlaylists(BeetsPlugin):
         for path, data in self._playlist_data():
             print(f"{path.stem}\t{data['title']}")
 
-    def sync(self, lib, playlist=None):
+    def existing_playlists(self) -> dict[str, list[Playlist]]:
+        """All audio playlists on the server, grouped by title."""
+        assert self.plex is not None
+        playlists: dict[str, list[Playlist]] = {}
+        for pl in self.plex.playlists(playlistType="audio"):
+            playlists.setdefault(pl.title, []).append(pl)
+        return playlists
+
+    def sync(self, lib, playlist=None, dry_run=False):
         self.setup()
 
+        existing = self.existing_playlists()
+        counts: dict[str, int] = {}
         for data in self.playlists(playlist):
-            self._create_playlist(lib, data["title"], data["tracks"])
+            result = self._create_playlist(
+                lib,
+                data["title"],
+                data["tracks"],
+                existing=existing.get(data["title"]),
+                dry_run=dry_run,
+            )
+            counts[result] = counts.get(result, 0) + 1
+
+        labels = {
+            "created": "updated",
+            "unchanged": "up to date",
+            "would-update": "would update",
+            "empty": "skipped (no library tracks)",
+            "error": "failed",
+        }
+        summary = ", ".join(
+            f"{counts[key]} {label}"
+            for key, label in labels.items()
+            if counts.get(key)
+        )
+        print(f"Done: {summary or 'nothing to do'}")
 
     def list(self, lib, *, missing_only: bool = False):
         """Lists the releases found in the current library"""
@@ -291,6 +437,12 @@ class SyncCommand(ui.Subcommand):
             dest="list_playlists",
             help="list available playlist dates and titles, then exit",
         )
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            dest="dry_run",
+            help="report which playlists would be updated, without changing Plex",
+        )
 
         subparsers = parser.add_subparsers(
             prog=parser.prog + " gdplex", dest="command", required=False
@@ -310,6 +462,12 @@ class SyncCommand(ui.Subcommand):
             dest="list_playlists",
             help="list available playlist dates and titles, then exit",
         )
+        sync_parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            dest="dry_run",
+            help="report which playlists would be updated, without changing Plex",
+        )
 
         super(SyncCommand, self).__init__(
             self.name, parser, self.help, aliases=self.aliases
@@ -320,7 +478,7 @@ class SyncCommand(ui.Subcommand):
         if o.get("list_playlists"):
             self.plugin.list_playlists()
             return
-        self.plugin.sync(lib, o.get("playlist"))
+        self.plugin.sync(lib, o.get("playlist"), dry_run=o.get("dry_run", False))
 
     def func(self, lib, opts, _):
         opts.func(lib, opts)

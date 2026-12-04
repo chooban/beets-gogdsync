@@ -48,10 +48,14 @@ plex:
 # Usage
 
 ```sh
-beet gdplex
-beet gdplex sync --playlist 1977-11-06   # sync a single show
-beet gdplex --list                        # list available shows (date + title)
-
+beet gdplex                                # sync all shows
+beet gdplex sync --playlist 1977-11-06     # sync a single show
+beet gdplex --list                         # list available shows (date + title)
+beet gdplex sync --dry-run                 # report gaps without changing Plex
 ```
+
+Syncing checks the existing Plex playlists first and only touches a show whose
+playlist is missing tracks, has extra tracks, or is in the wrong order. Shows
+that are already complete are skipped, so repeat runs are quick.
 
 By default it's very quiet, you can use `beet -vv gdplex` to see what it's doing.
